@@ -6,13 +6,9 @@ const state = {
   exportPageSize: 10,
   exportTotalPages: 1,
   activeDagId: "",
-  dagPage: 1,
-  dagTotalPages: 1,
   dagHistoryPage: 1,
   dagHistoryTotalPages: 1,
   activeTaskKey: "",
-  taskPage: 1,
-  taskTotalPages: 1,
   taskHistoryPage: 1,
   taskHistoryTotalPages: 1,
 };
@@ -104,7 +100,7 @@ async function refreshDateDefaults() {
   const query = new URLSearchParams({ action: selectedAction() });
   if (runNum) query.set("run_num", runNum);
   try {
-    const defaults = await api(`/api/defaults?${query.toString()}`);
+    const defaults = await api(`api/defaults?${query.toString()}`);
     form.start_date.value = defaults.start_date || "";
     form.end_date.value = defaults.end_date || "";
     $("#dateRuleMessage").textContent = defaults.message || "";
@@ -114,7 +110,7 @@ async function refreshDateDefaults() {
 }
 
 async function loadSummary() {
-  const data = await api("/api/summary");
+  const data = await api("api/summary");
   state.today = data.today;
   $("#todayLabel").textContent = `Today: ${data.today}`;
   $("#pendingCount").textContent = data.pending || 0;
@@ -132,7 +128,7 @@ async function loadPending() {
   const query = new URLSearchParams({ status: "pending" });
   if (checker) query.set("checker", checker);
   if (pod) query.set("pod", pod);
-  const rows = await api(`/api/requests?${query.toString()}`);
+  const rows = await api(`api/requests?${query.toString()}`);
   $("#pendingBody").innerHTML =
     rows
       .map(
@@ -161,48 +157,15 @@ async function loadPending() {
 }
 
 async function loadExportPreview() {
-  const rows = await api("/api/export-preview");
+  const rows = await api("api/export-preview");
   state.exportRows = rows;
   renderExportPreview();
 }
 
-async function loadDagEntries() {
-  const dagId = $("#dagFilter").value.trim();
-  const query = new URLSearchParams();
-  if (dagId) query.set("dag_id", dagId);
-  query.set("page", state.dagPage);
-  const rows = await api(`/api/dag-entries?${query.toString()}`);
-  state.dagPage = rows.page || 1;
-  state.dagTotalPages = rows.total_pages || 1;
-  $("#dagPageLabel").textContent = `Page ${state.dagPage} of ${state.dagTotalPages} (${rows.total || 0} DAGs)`;
-  $("#dagPageInput").value = state.dagPage;
-  $("#dagPageInput").max = state.dagTotalPages;
-  $("#dagPrevPage").disabled = state.dagPage <= 1;
-  $("#dagNextPage").disabled = state.dagPage >= state.dagTotalPages;
-  $("#dagBody").innerHTML =
-    rows.rows
-      .map(
-        (row) => `
-          <tr>
-            <td>${row.id}</td>
-            <td>${escapeHtml(formatDateTime(row.created_at))}</td>
-            <td>${escapeHtml(row.dag_id)}</td>
-            <td>${escapeHtml(row.description)}</td>
-            <td>${escapeHtml(row.schedule_interval)}</td>
-            <td>${escapeHtml(row.start_datetime)}</td>
-            <td>${escapeHtml(row.end_date)}</td>
-            <td>${escapeHtml(row.status)}</td>
-            <td>${escapeHtml(row.owner)}</td>
-            <td>${escapeHtml(row.request_type)}</td>
-            <td>${escapeHtml(row.run_on_holiday)}</td>
-          </tr>
-        `
-      )
-      .join("") || `<tr><td colspan="11">No DAG records.</td></tr>`;
-}
-
 function fillDagForm(row) {
   const form = $("#dagForm");
+  form.dataset.loadedKey = row.dag_id;
+  form.dataset.loadedVersion = row.id;
   [
     "dag_id",
     "description",
@@ -268,11 +231,13 @@ function renderDagHistory(data) {
             <td>${escapeHtml(row.owner)}</td>
             <td>${escapeHtml(row.request_type)}</td>
             <td>${escapeHtml(row.run_on_holiday)}</td>
+            <td>${escapeHtml(row.maker ?? "")}</td>
+            <td>${escapeHtml(row.checker ?? "")}</td>
             <td>${formatDagChanges(row.changes)}</td>
           </tr>
         `
       )
-      .join("") || `<tr><td colspan="13">No history for this dag_id.</td></tr>`;
+      .join("") || `<tr><td colspan="15">No history for this dag_id.</td></tr>`;
 }
 
 function formatDagChanges(changes) {
@@ -305,7 +270,7 @@ async function loadDagForEdit() {
   }
   try {
     const query = new URLSearchParams({ dag_id: dagId, page: state.dagHistoryPage });
-    const data = await api(`/api/dag-history?${query.toString()}`);
+    const data = await api(`api/dag-history?${query.toString()}`);
     state.activeDagId = data.dag_id;
     if (data.current_record) {
       fillDagForm(data.current_record);
@@ -327,17 +292,12 @@ function clearDagHistory() {
   state.dagHistoryPage = 1;
   state.dagHistoryTotalPages = 1;
   $("#dagHistoryLabel").textContent = "No dag_id loaded.";
-  $("#dagHistoryBody").innerHTML = `<tr><td colspan="13">No history loaded.</td></tr>`;
+  $("#dagHistoryBody").innerHTML = `<tr><td colspan="15">No history loaded.</td></tr>`;
   $("#dagHistoryPageLabel").textContent = "Page 1 of 1";
   $("#dagHistoryPageInput").value = 1;
   $("#dagHistoryPageInput").max = 1;
   $("#dagHistoryPrevPage").disabled = true;
   $("#dagHistoryNextPage").disabled = true;
-}
-
-function setDagPage(page) {
-  state.dagPage = Math.min(Math.max(1, page), state.dagTotalPages);
-  loadDagEntries();
 }
 
 function setDagHistoryPage(page) {
@@ -349,41 +309,10 @@ function setDagHistoryPage(page) {
   loadDagForEdit();
 }
 
-async function loadTaskEntries() {
-  const taskKey = $("#taskFilter").value.trim();
-  const query = new URLSearchParams();
-  if (taskKey) query.set("task_id", taskKey);
-  query.set("page", state.taskPage);
-  const rows = await api(`/api/task-entries?${query.toString()}`);
-  state.taskPage = rows.page || 1;
-  state.taskTotalPages = rows.total_pages || 1;
-  $("#taskPageLabel").textContent = `Page ${state.taskPage} of ${state.taskTotalPages} (${rows.total || 0} TASKS)`;
-  $("#taskPageInput").value = state.taskPage;
-  $("#taskPageInput").max = state.taskTotalPages;
-  $("#taskPrevPage").disabled = state.taskPage <= 1;
-  $("#taskNextPage").disabled = state.taskPage >= state.taskTotalPages;
-  $("#taskBody").innerHTML =
-    rows.rows
-      .map(
-        (row) => `
-          <tr>
-            <td>${row.id}</td>
-            <td>${escapeHtml(formatDateTime(row.created_at))}</td>
-            <td>${escapeHtml(row.dag_id)}</td>
-            <td>${escapeHtml(row.task_id)}</td>
-            <td>${escapeHtml(row.task_unique_key)}</td>
-            <td>${escapeHtml(row.task_name)}</td>
-            <td>${escapeHtml(row.shell_command)}</td>
-            <td>${escapeHtml(row.dependency_task || "")}</td>
-            <td>${escapeHtml(row.trigger_rule || "")}</td>
-          </tr>
-        `
-      )
-      .join("") || `<tr><td colspan="9">No TASKS records.</td></tr>`;
-}
-
 function fillTaskForm(row) {
   const form = $("#taskForm");
+  form.dataset.loadedKey = row.task_id;
+  form.dataset.loadedVersion = row.id;
   TASK_FIELDS.forEach((key) => {
     if (form.elements[key]) {
       form.elements[key].value = row?.[key] ?? "";
@@ -396,7 +325,7 @@ function clearTaskHistory() {
   state.taskHistoryPage = 1;
   state.taskHistoryTotalPages = 1;
   $("#taskHistoryLabel").textContent = "No task_id loaded.";
-  $("#taskHistoryBody").innerHTML = `<tr><td colspan="10">No history loaded.</td></tr>`;
+  $("#taskHistoryBody").innerHTML = `<tr><td colspan="12">No history loaded.</td></tr>`;
   $("#taskHistoryPageLabel").textContent = "Page 1 of 1";
   $("#taskHistoryPageInput").value = 1;
   $("#taskHistoryPageInput").max = 1;
@@ -430,11 +359,13 @@ function renderTaskHistory(data) {
             <td>${escapeHtml(row.task_name)}</td>
             <td>${escapeHtml(row.trigger_rule || "")}</td>
             <td>${escapeHtml(row.task_inactive_flag || "")}</td>
+            <td>${escapeHtml(row.maker ?? "")}</td>
+            <td>${escapeHtml(row.checker ?? "")}</td>
             <td>${formatDagChanges(row.changes)}</td>
           </tr>
         `
       )
-      .join("") || `<tr><td colspan="10">No history for this task_id.</td></tr>`;
+      .join("") || `<tr><td colspan="12">No history for this task_id.</td></tr>`;
 }
 
 async function loadTaskForEdit() {
@@ -445,7 +376,7 @@ async function loadTaskForEdit() {
   }
   try {
     const query = new URLSearchParams({ task_id: taskKey, page: state.taskHistoryPage });
-    const data = await api(`/api/task-history?${query.toString()}`);
+    const data = await api(`api/task-history?${query.toString()}`);
     state.activeTaskKey = data.task_id;
     if (data.current_record) {
       fillTaskForm(data.current_record);
@@ -460,11 +391,6 @@ async function loadTaskForEdit() {
     $("#taskMessage").textContent = error.message;
     $("#taskMessage").className = "message error";
   }
-}
-
-function setTaskPage(page) {
-  state.taskPage = Math.min(Math.max(1, page), state.taskTotalPages);
-  loadTaskEntries();
 }
 
 function setTaskHistoryPage(page) {
@@ -497,9 +423,9 @@ function renderExportPreview() {
   const pageStart = (state.exportPage - 1) * state.exportPageSize;
   const pageRows = rows.slice(pageStart, pageStart + state.exportPageSize);
   const labels = {
-    ALL: "Shows the full picture that would be exported now.",
-    STOP: "Showing current STOP records that would be exported now.",
-    RESUME: "Showing current RESUME records that would be exported now.",
+    ALL: "Shows the latest approved record for each Run_Num.",
+    STOP: "Showing current STOP records.",
+    RESUME: "Showing current RESUME records.",
   };
   $("#exportPreviewLabel").textContent = labels[state.exportFilter];
   $("#willExportMetric").classList.toggle("active", state.exportFilter === "ALL");
@@ -528,7 +454,7 @@ function renderExportPreview() {
           </tr>
         `
       )
-      .join("") || `<tr><td colspan="10">No approved/exported records would be exported.</td></tr>`;
+      .join("") || `<tr><td colspan="10">No effective records found.</td></tr>`;
 }
 
 function changeExportPage(delta) {
@@ -545,35 +471,58 @@ async function refreshAll() {
   await loadSummary();
   await loadPending();
   await loadExportPreview();
-  await loadDagEntries();
-  await loadTaskEntries();
+  await Promise.all([refreshConfigQueue("dag"), refreshConfigQueue("task")]);
+}
+
+const pendingRequestKeys = new Map();
+const requestSubmissionFields = ["run_num", "action", "maker", "checker", "pod", "remark"];
+
+function requestSubmission(form) {
+  const fields = new FormData(form);
+  return Object.fromEntries(requestSubmissionFields.map((name) => [name, String(fields.get(name) ?? "").trim()]));
 }
 
 async function submitRequest(event) {
   event.preventDefault();
   const form = event.currentTarget;
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+
   const message = $("#formMessage");
   message.textContent = "";
   message.className = "message";
 
-  const payload = Object.fromEntries(new FormData(form));
-  if (!String(payload.task_unique_key || "").trim()) {
-    payload.task_unique_key = calculatedTaskUniqueKey(payload.dag_id, payload.task_id);
-  }
+  const payload = requestSubmission(form);
+  const signature = JSON.stringify(payload);
+  button.disabled = true;
   try {
-    const row = await api("/api/requests", {
+    if (!pendingRequestKeys.has(signature)) {
+      const randomBytes = crypto.getRandomValues(new Uint8Array(16));
+      const key = Array.from(randomBytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+      pendingRequestKeys.set(signature, key);
+    }
+    const row = await api("api/requests", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, idempotency_key: pendingRequestKeys.get(signature) }),
     });
+    pendingRequestKeys.delete(signature);
     message.textContent = `Submitted request #${row.id}.`;
     message.classList.add("ok");
-    form.run_num.value = "";
-    form.remark.value = "";
-    await refreshDateDefaults();
-    await refreshAll();
+    if (JSON.stringify(requestSubmission(form)) === signature) {
+      form.run_num.value = "";
+      form.remark.value = "";
+    }
+    try {
+      await refreshDateDefaults();
+      await refreshAll();
+    } catch (error) {
+      message.textContent = `Submitted request #${row.id}. Refresh failed. Use Refresh to update the list.`;
+    }
   } catch (error) {
     message.textContent = error.message;
     message.classList.add("error");
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -584,7 +533,7 @@ async function decide(id, decision) {
     return;
   }
   try {
-    await api(`/api/requests/${id}/decision`, {
+    await api(`api/requests/${id}/decision`, {
       method: "POST",
       body: JSON.stringify({ decision, checker }),
     });
@@ -598,7 +547,7 @@ async function lookupRunNum() {
   const runNum = $("#lookupRunNum").value.trim();
   if (!runNum) return;
   try {
-    const data = await api(`/api/history?run_num=${encodeURIComponent(runNum)}`);
+    const data = await api(`api/history?run_num=${encodeURIComponent(runNum)}`);
     const statusClass =
       data.current_status === "STOPPED" ? "status-stopped" : "status-resumed";
     const record = data.current_record;
@@ -634,20 +583,6 @@ async function lookupRunNum() {
   }
 }
 
-async function exportExcel() {
-  try {
-    const data = await api("/api/export", { method: "POST", body: "{}" });
-    const link = $("#exportLink");
-    const fileName = data.file.split(/[\\/]/).pop();
-    link.hidden = false;
-    link.href = `/exports/${fileName}`;
-    link.textContent = `Open ${fileName} (${data.record_count} rows)`;
-    await refreshAll();
-  } catch (error) {
-    alert(error.message);
-  }
-}
-
 async function importHistory(event) {
   event.preventDefault();
   const message = $("#importMessage");
@@ -663,7 +598,7 @@ async function importHistory(event) {
   const formData = new FormData();
   formData.append("file", fileInput.files[0]);
   try {
-    const response = await fetch("/api/import-history", {
+    const response = await fetch("api/import-history", {
       method: "POST",
       body: formData,
     });
@@ -693,10 +628,9 @@ async function importDagExcel(event) {
     return;
   }
 
-  const formData = new FormData();
-  formData.append("file", fileInput.files[0]);
+  const formData = new FormData(event.currentTarget);
   try {
-    const response = await fetch("/api/dag-import", {
+    const response = await fetch("api/dag-import", {
       method: "POST",
       body: formData,
     });
@@ -708,83 +642,137 @@ async function importDagExcel(event) {
       ? ` Failed ${data.failed_count} row(s); first issue: row ${data.failed_rows[0].row} - ${data.failed_rows[0].error}.`
       : "";
     message.textContent =
-      `Imported ${data.imported_count} DAG record(s) from ${data.sheet}. ` +
+      `Submitted ${data.submitted_count} DAG change(s) for review from ${data.sheet}. ` +
       `Skipped ${data.skipped_unchanged} unchanged and ${data.skipped_blank_dag_id} blank dag_id row(s).` +
       failedText;
     message.classList.add(data.failed_count ? "error" : "ok");
     fileInput.value = "";
-    state.dagPage = 1;
-    await loadDagEntries();
-    if (state.activeDagId) {
-      state.dagHistoryPage = 1;
-      $("#dagLookupId").value = state.activeDagId;
-      await loadDagForEdit();
-    }
+    await refreshConfigQueue("dag", 1);
   } catch (error) {
     message.textContent = error.message;
     message.classList.add("error");
   }
 }
 
-async function submitDagEntry(event) {
+async function submitConfigChange(event, kind) {
   event.preventDefault();
   const form = event.currentTarget;
-  const message = $("#dagMessage");
-  message.textContent = "";
-  message.className = "message";
-
+  const button = form.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  const message = $(`#${kind}Message`);
   const payload = Object.fromEntries(new FormData(form));
+  const key = String(payload[kind === "dag" ? "dag_id" : "task_id"]).trim().toLowerCase();
+  if (form.dataset.loadedKey?.toLowerCase() === key) {
+    payload.base_entry_id = Number(form.dataset.loadedVersion);
+  }
+  button.disabled = true;
+  message.className = "message";
+  message.textContent = "Submitting...";
   try {
-    const row = await api("/api/dag-entries", {
+    const change = await api(`api/${kind}-entries`, {
       method: "POST",
       body: JSON.stringify(payload),
     });
-    message.textContent = `Saved DAG row #${row.id}.`;
+    message.textContent = `Change #${change.id} submitted for approval.`;
     message.classList.add("ok");
-    state.activeDagId = row.dag_id;
-    $("#dagLookupId").value = row.dag_id;
-    state.dagHistoryPage = 1;
-    form.dag_id.value = "";
-    form.description.value = "";
-    form.schedule_interval.value = "";
-    form.event_date_table.value = "";
-    form.start_datetime.value = "";
-    form.end_date.value = "";
-    form.email.value = "";
-    form.owner.value = "";
-    form.last_released_date.value = "";
-    form.machine_type.value = "";
-    form.image_version.value = "";
-    form.request_type.value = "";
-    form.num_workers.value = "";
-    form.run_on_holiday.value = "";
-    form.vm_alive_days.value = "";
-    form.skip_run_base_completion_token.value = "";
-    form.token_file_bucket.value = "";
-    form.token_file_path_in_bucket.value = "";
-    form.pega_night_batch_flag.value = "";
-    form.stop_successful_mail_ser.value = "";
-    form.pega_intra_batch_flag.value = "";
-    form.myfeed_reminder_flag.value = "";
-    await loadDagEntries();
-    await loadDagForEdit();
+    await refreshConfigQueue(kind, 1);
   } catch (error) {
     message.textContent = error.message;
     message.classList.add("error");
+  } finally {
+    button.disabled = false;
   }
 }
 
-async function exportDagExcel() {
+async function refreshConfigQueue(kind, page = 1) {
+  const queue = $(`#${kind}Review`);
+  const checker = queue.querySelector(".review-checker").value.trim();
+  const body = queue.querySelector(".review-rows");
+  const errorMessage = queue.querySelector(".review-message");
+  const query = new URLSearchParams({ kind, status: "pending", checker, page });
+  queue.dataset.query = query.toString();
   try {
-    const data = await api("/api/dag-export", { method: "POST", body: "{}" });
-    const link = $("#dagExportLink");
-    const fileName = data.file.split(/[\\/]/).pop();
-    link.hidden = false;
-    link.href = `/exports/${fileName}`;
-    link.textContent = `Open ${fileName} (${data.record_count} rows)`;
+    const data = await api(`api/config-changes?${query}`);
+    if (queue.dataset.query !== query.toString()) return;
+    queue.dataset.page = data.page;
+    queue.querySelector(".review-page").textContent = `Page ${data.page} of ${data.total_pages}`;
+    queue.querySelector(".review-prev").disabled = data.page <= 1;
+    queue.querySelector(".review-next").disabled = data.page >= data.total_pages;
+    errorMessage.textContent = "";
+    body.innerHTML = data.rows.map((row) => {
+      const detail = Object.entries(JSON.parse(row.proposed_values))
+        .map(([name, value]) => `<dt>${escapeHtml(name)}</dt><dd>${escapeHtml(value || "—")}</dd>`).join("");
+      const actions = `<button type="button" data-decision="approve" data-id="${row.id}">Approve</button>
+                       <button type="button" data-decision="reject" data-id="${row.id}">Reject</button>`;
+      return `<tr>
+        <td>#${row.id}<br>${escapeHtml(formatDateTime(row.created_at))}</td>
+        <td>${escapeHtml(row.business_key)}<br>Base: ${row.base_entry_id ?? "New record"}</td>
+        <td>${escapeHtml(row.maker)}</td><td>${escapeHtml(row.checker)}</td>
+        <td><details><summary>Proposed values</summary><dl>${detail}</dl></details></td>
+        <td>${actions}</td>
+      </tr>`;
+    }).join("") || '<tr><td colspan="6">No pending changes found.</td></tr>';
   } catch (error) {
-    alert(error.message);
+    if (queue.dataset.query === query.toString()) errorMessage.textContent = error.message;
   }
+}
+
+function setupConfigQueue(kind, title) {
+  const queue = $(`#${kind}Review`);
+  queue.innerHTML = `
+    <h2>${title} Checker Queue</h2>
+    <form class="lookup-row">
+      <label>Checker <input class="review-checker" placeholder="Assigned checker" /></label>
+      <button type="submit">Search</button>
+    </form>
+    <p class="message review-message" role="alert"></p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Change</th><th>Key</th><th>Maker</th><th>Checker</th>
+        <th>Details</th><th>Decision</th></tr></thead>
+      <tbody class="review-rows"></tbody>
+    </table></div>
+    <div class="pagination">
+      <button type="button" class="review-prev" disabled>Previous</button>
+      <span class="review-page"></span>
+      <button type="button" class="review-next" disabled>Next</button>
+    </div>`;
+  queue.querySelector("form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    refreshConfigQueue(kind);
+  });
+  queue.querySelector(".review-prev").addEventListener("click", () => refreshConfigQueue(kind, Number(queue.dataset.page) - 1));
+  queue.querySelector(".review-next").addEventListener("click", () => refreshConfigQueue(kind, Number(queue.dataset.page) + 1));
+  queue.querySelector(".review-rows").addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-decision]");
+    if (!button || button.disabled) return;
+    const message = queue.querySelector(".review-message");
+    const checker = queue.querySelector(".review-checker").value.trim();
+    if (!checker) {
+      message.textContent = "Enter your checker name before making a decision.";
+      return;
+    }
+    const decision = button.dataset.decision;
+    const reason = decision === "reject" ? window.prompt("Enter the rejection reason") : "";
+    if (reason === null) return;
+    if (decision === "reject" && !reason.trim()) {
+      message.textContent = "Enter a rejection reason.";
+      return;
+    }
+    const buttons = button.closest("td").querySelectorAll("button");
+    buttons.forEach((control) => { control.disabled = true; });
+    try {
+      await api(`api/config-changes/${button.dataset.id}/decision`, {
+        method: "POST",
+        body: JSON.stringify({ decision, checker, reject_reason: reason }),
+      });
+    } catch (error) {
+      message.textContent = error.message;
+      buttons.forEach((control) => { control.disabled = false; });
+      return;
+    }
+    await refreshConfigQueue(kind, Number(queue.dataset.page));
+    message.textContent = decision === "approve" ? "Approved. The new version is now effective." : "Change rejected.";
+  });
 }
 
 async function importTasksExcel(event) {
@@ -799,10 +787,9 @@ async function importTasksExcel(event) {
     return;
   }
 
-  const formData = new FormData();
-  formData.append("file", fileInput.files[0]);
+  const formData = new FormData(event.currentTarget);
   try {
-    const response = await fetch("/api/tasks-import", {
+    const response = await fetch("api/tasks-import", {
       method: "POST",
       body: formData,
     });
@@ -814,73 +801,25 @@ async function importTasksExcel(event) {
       ? ` Failed ${data.failed_count} row(s); first issue: row ${data.failed_rows[0].row} - ${data.failed_rows[0].error}.`
       : "";
     message.textContent =
-      `Imported ${data.imported_count} TASKS record(s) from ${data.sheet}. ` +
+      `Submitted ${data.submitted_count} TASKS change(s) for review from ${data.sheet}. ` +
       `Skipped ${data.skipped_unchanged} unchanged and ${data.skipped_blank_task} blank task row(s).` +
       failedText;
     message.classList.add(data.failed_count ? "error" : "ok");
     fileInput.value = "";
-    state.taskPage = 1;
-    await loadTaskEntries();
-    if (state.activeTaskKey) {
-      state.taskHistoryPage = 1;
-      $("#taskLookupKey").value = state.activeTaskKey;
-      await loadTaskForEdit();
-    }
+    await refreshConfigQueue("task", 1);
   } catch (error) {
     message.textContent = error.message;
     message.classList.add("error");
-  }
-}
-
-async function submitTaskEntry(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const message = $("#taskMessage");
-  message.textContent = "";
-  message.className = "message";
-
-  const payload = Object.fromEntries(new FormData(form));
-  try {
-    const row = await api("/api/task-entries", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    message.textContent = `Saved TASKS row #${row.id}.`;
-    message.classList.add("ok");
-    state.activeTaskKey = row.task_id;
-    $("#taskLookupKey").value = row.task_id;
-    state.taskHistoryPage = 1;
-    form.reset();
-    form.file_wait_bucket.value = "hsbc-10272718-ombbusvis-prod-team-wpbcamp";
-    form.filewait_time_out_in_seconds.value = "0";
-    await loadTaskEntries();
-    await loadTaskForEdit();
-  } catch (error) {
-    message.textContent = error.message;
-    message.classList.add("error");
-  }
-}
-
-async function exportTasksExcel() {
-  try {
-    const data = await api("/api/tasks-export", { method: "POST", body: "{}" });
-    const link = $("#tasksExportLink");
-    const fileName = data.file.split(/[\\/]/).pop();
-    link.hidden = false;
-    link.href = `/exports/${fileName}`;
-    link.textContent = `Open ${fileName} (${data.record_count} rows)`;
-  } catch (error) {
-    alert(error.message);
   }
 }
 
 async function exportDatabaseJson() {
   try {
-    const data = await api("/api/export-json", { method: "POST", body: "{}" });
+    const data = await api("api/export-json", { method: "POST", body: "{}" });
     const link = $("#exportJsonLink");
     const fileName = data.file.split(/[\\/]/).pop();
     link.hidden = false;
-    link.href = `/exports/${fileName}`;
+    link.href = `exports/${fileName}`;
     link.textContent =
       `Open ${fileName} (` +
       `${data.run_num_count || 0} Run_Num, ` +
@@ -928,8 +867,10 @@ document.addEventListener("click", (event) => {
 });
 
 $("#requestForm").addEventListener("submit", submitRequest);
-$("#dagForm").addEventListener("submit", submitDagEntry);
-$("#taskForm").addEventListener("submit", submitTaskEntry);
+setupConfigQueue("dag", "DAG");
+setupConfigQueue("task", "TASKS");
+$("#dagForm").addEventListener("submit", (event) => submitConfigChange(event, "dag"));
+$("#taskForm").addEventListener("submit", (event) => submitConfigChange(event, "task"));
 $("#importForm").addEventListener("submit", importHistory);
 $("#dagImportForm").addEventListener("submit", importDagExcel);
 $("#tasksImportForm").addEventListener("submit", importTasksExcel);
@@ -939,7 +880,7 @@ let mcActiveKey = "";
 async function loadMcPage(page) {
   if (!mcActiveKey) return;
   try {
-    const result = await api(`/api/mc?key=${encodeURIComponent(mcActiveKey)}&page=${page}`);
+    const result = await api(`api/mc?key=${encodeURIComponent(mcActiveKey)}&page=${page}`);
     mcPage = result.page;
     mcTotalPages = result.total_pages;
     $("#mcBody").innerHTML = result.items.map((row) => `<tr>${["proposition_active", "py_name", "py_label", "bs_group", "prod_start_dt", "eligibility_rule", "start_date", "end_date"].map((field) => `<td>${escapeHtml(row[field])}</td>`).join("")}</tr>`).join("") || '<tr><td colspan="8">No matching records.</td></tr>';
@@ -966,7 +907,7 @@ $("#mcImportForm").addEventListener("submit", async (event) => {
   button.disabled = true;
   message.textContent = "Importing...";
   try {
-    const response = await fetch("/api/mc-import", { method: "POST", body: data });
+    const response = await fetch("api/mc-import", { method: "POST", body: data });
     const result = await response.json();
     if (!response.ok || result.error) throw new Error(result.error || "Import failed");
     message.textContent = `Imported ${result.imported_count} record(s) from ${result.sheet}; skipped ${result.skipped_count} row(s) without pyName.`;
@@ -985,17 +926,15 @@ $("#runningForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   runningResult = null;
   $("#runningDownload").disabled = true;
-  $("#runningExcelDownload").disabled = true;
   $("#runningResults").replaceChildren();
   $("#runningMessage").textContent = "Checking…";
   const pyNames = $("#runningInput").value.split(/[\n,，;；]+/).map((name) => name.trim()).filter(Boolean);
   try {
-    const data = await api("/api/running-status", {
+    const data = await api("api/running-status", {
       method: "POST", body: JSON.stringify({ py_names: pyNames }),
     });
     runningResult = data;
     $("#runningDownload").disabled = false;
-    $("#runningExcelDownload").disabled = false;
     $("#runningMessage").textContent = `Checked ${data.results.length} pyName(s), as of ${data.today}.`;
     $("#runningResults").innerHTML = data.results.map((item) => `
       <article class="panel">
@@ -1016,31 +955,6 @@ $("#runningDownload").addEventListener("click", () => {
   link.download = `running-status-${runningResult.today}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
-$("#runningExcelDownload").addEventListener("click", async () => {
-  if (!runningResult) return;
-  const button = $("#runningExcelDownload");
-  button.disabled = true;
-  try {
-    const response = await fetch("/api/running-status-excel", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(runningResult),
-    });
-    if (!response.ok) {
-      const error = await response.json();
-      throw new Error(error.error || "Excel export failed");
-    }
-    const url = URL.createObjectURL(await response.blob());
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `running-status-${runningResult.today}.xlsx`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (error) {
-    $("#runningMessage").textContent = error.message;
-  } finally {
-    button.disabled = false;
-  }
 });
 $("#exportJsonButton").addEventListener("click", exportDatabaseJson);
 $("#lookupButton").addEventListener("click", lookupRunNum);
@@ -1068,19 +982,10 @@ $("#clearCheckerFilter").addEventListener("click", () => {
 $("#lookupRunNum").addEventListener("keydown", (event) => {
   if (event.key === "Enter") lookupRunNum();
 });
-$("#exportButton").addEventListener("click", exportExcel);
-$("#dagFilter").addEventListener("input", () => {
-  state.dagPage = 1;
-  loadDagEntries();
-});
-$("#dagExportButton").addEventListener("click", exportDagExcel);
-$("#taskFilter").addEventListener("input", () => {
-  state.taskPage = 1;
-  loadTaskEntries();
-});
-$("#tasksExportButton").addEventListener("click", exportTasksExcel);
 $("#clearDagForm").addEventListener("click", () => {
   $("#dagForm").reset();
+  delete $("#dagForm").dataset.loadedKey;
+  delete $("#dagForm").dataset.loadedVersion;
   $("#dagLookupId").value = "";
   clearDagHistory();
   $("#dagMessage").textContent = "";
@@ -1088,6 +993,8 @@ $("#clearDagForm").addEventListener("click", () => {
 });
 $("#clearTaskForm").addEventListener("click", () => {
   $("#taskForm").reset();
+  delete $("#taskForm").dataset.loadedKey;
+  delete $("#taskForm").dataset.loadedVersion;
   $("#taskForm").file_wait_bucket.value = "hsbc-10272718-ombbusvis-prod-team-wpbcamp";
   $("#taskForm").filewait_time_out_in_seconds.value = "0";
   refreshTaskUniqueKey();
@@ -1105,23 +1012,11 @@ $("#taskLookupKey").addEventListener("keydown", (event) => {
 document.querySelectorAll(".tab-button").forEach((button) => {
   button.addEventListener("click", () => showPage(button.dataset.page));
 });
-$("#dagPrevPage").addEventListener("click", () => setDagPage(state.dagPage - 1));
-$("#dagNextPage").addEventListener("click", () => setDagPage(state.dagPage + 1));
-$("#dagGoPage").addEventListener("click", () => setDagPage(Number($("#dagPageInput").value || 1)));
-$("#dagPageInput").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") setDagPage(Number($("#dagPageInput").value || 1));
-});
 $("#dagHistoryPrevPage").addEventListener("click", () => setDagHistoryPage(state.dagHistoryPage - 1));
 $("#dagHistoryNextPage").addEventListener("click", () => setDagHistoryPage(state.dagHistoryPage + 1));
 $("#dagHistoryGoPage").addEventListener("click", () => setDagHistoryPage(Number($("#dagHistoryPageInput").value || 1)));
 $("#dagHistoryPageInput").addEventListener("keydown", (event) => {
   if (event.key === "Enter") setDagHistoryPage(Number($("#dagHistoryPageInput").value || 1));
-});
-$("#taskPrevPage").addEventListener("click", () => setTaskPage(state.taskPage - 1));
-$("#taskNextPage").addEventListener("click", () => setTaskPage(state.taskPage + 1));
-$("#taskGoPage").addEventListener("click", () => setTaskPage(Number($("#taskPageInput").value || 1)));
-$("#taskPageInput").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") setTaskPage(Number($("#taskPageInput").value || 1));
 });
 $("#taskHistoryPrevPage").addEventListener("click", () => setTaskHistoryPage(state.taskHistoryPage - 1));
 $("#taskHistoryNextPage").addEventListener("click", () => setTaskHistoryPage(state.taskHistoryPage + 1));

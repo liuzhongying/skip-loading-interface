@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -7,16 +8,17 @@ import re
 import sqlite3
 import sys
 from io import BytesIO
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.worksheet.table import Table, TableStyleInfo
+from openpyxl.styles import Alignment, Font
+
+from omnibase import Omnibase, OmnibaseBusyError
 
 
 if getattr(sys, "frozen", False):
@@ -34,12 +36,12 @@ def configured_path(env_name: str, default: Path) -> Path:
 
 DB_PATH = configured_path("SKIP_LOADING_DB_PATH", BASE_DIR / "data" / "skip_loading.db")
 EXPORT_DIR = configured_path("SKIP_LOADING_EXPORT_DIR", BASE_DIR / "exports")
-BACKUP_DIR = configured_path("SKIP_LOADING_BACKUP_DIR", DB_PATH.parent / "backups")
 STATIC_DIR = BUNDLE_DIR / "static"
+OMNIBASE_DATASET = os.environ.get("SKIP_LOADING_OMNIBASE_DATASET", "").strip()
+omnibase_storage: Omnibase | None = None
 
 FAR_FUTURE = date(2099, 12, 31)
 DATE_FORMAT = "%Y-%m-%d"
-EXCEL_DATE_FORMAT = "dd mmm yyyy"
 DATABASE_BUSY_MESSAGE = "Another user is saving. Please retry after a few seconds."
 DAG_COLUMNS = [
     ("dag_id", "dag_id"),
@@ -126,10 +128,9 @@ TASK_REQUIRED_FIELDS = {
 def ensure_dirs() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def connect() -> sqlite3.Connection:
+def connect_sqlite() -> sqlite3.Connection:
     ensure_dirs()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -137,177 +138,246 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
-def backup_database(batch_id: str) -> Path:
-    ensure_dirs()
-    backup_path = BACKUP_DIR / f"skip_loading_db_backup_{batch_id}.db"
-    with sqlite3.connect(DB_PATH, timeout=30) as source:
-        source.execute("PRAGMA busy_timeout = 30000")
-        with sqlite3.connect(backup_path) as target:
-            source.backup(target)
-    return backup_path
+def init_sqlite_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS config_changes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            business_key TEXT NOT NULL,
+            proposed_values TEXT NOT NULL,
+            base_entry_id INTEGER,
+            applied_entry_id INTEGER,
+            maker TEXT NOT NULL,
+            checker TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            approval_status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            decided_at TEXT,
+            reject_reason TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_config_changes_queue
+        ON config_changes(kind, approval_status, id)
+    """)
+    conn.execute("""CREATE TABLE IF NOT EXISTS mc_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        proposition_active TEXT, py_name TEXT NOT NULL, py_label TEXT, bs_group TEXT,
+        prod_start_dt TEXT, eligibility_rule TEXT, start_date TEXT, end_date TEXT
+    )""")
+    if "py_label" not in {row["name"] for row in conn.execute("PRAGMA table_info(mc_entries)")}:
+        conn.execute("ALTER TABLE mc_entries ADD COLUMN py_label TEXT")
+    if "bs_group" not in {row["name"] for row in conn.execute("PRAGMA table_info(mc_entries)")}:
+        conn.execute("ALTER TABLE mc_entries ADD COLUMN bs_group TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mc_py_name ON mc_entries(py_name COLLATE NOCASE)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS requests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_num TEXT NOT NULL,
+            action TEXT NOT NULL CHECK(action IN ('STOP', 'RESUME')),
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            maker TEXT NOT NULL,
+            input_date TEXT NOT NULL,
+            checker TEXT,
+            approval_date TEXT,
+            remark TEXT NOT NULL,
+            pod TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'exported')),
+            reject_reason TEXT,
+            export_batch_id TEXT,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            previous_request_id INTEGER
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_run_num ON requests(run_num)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS request_submissions (
+            submission_key TEXT PRIMARY KEY NOT NULL,
+            payload_hash TEXT NOT NULL,
+            request_id INTEGER NOT NULL REFERENCES requests(id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS request_events (
+            request_id INTEGER PRIMARY KEY REFERENCES requests(id),
+            event_type TEXT NOT NULL CHECK(event_type IN ('approved', 'rejected')),
+            checker TEXT NOT NULL,
+            occurred_at TEXT NOT NULL,
+            reject_reason TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS dag_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dag_id TEXT NOT NULL,
+            description TEXT NOT NULL,
+            schedule_interval TEXT NOT NULL,
+            event_date_table TEXT,
+            start_datetime TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            status TEXT NOT NULL,
+            email TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            last_released_date TEXT,
+            gcp_project_id TEXT NOT NULL,
+            ad_group TEXT NOT NULL,
+            machine_type TEXT NOT NULL,
+            mount_bucket TEXT NOT NULL,
+            image_version TEXT NOT NULL,
+            request_type TEXT NOT NULL,
+            num_workers TEXT,
+            bucket_folder TEXT NOT NULL,
+            run_on_holiday TEXT NOT NULL,
+            vm_alive_days TEXT,
+            skip_run_base_completion_token TEXT NOT NULL,
+            token_file_bucket TEXT,
+            token_file_path_in_bucket TEXT,
+            token_file_offset TEXT NOT NULL,
+            pega_night_batch_flag TEXT,
+            stop_successful_mail_ser TEXT,
+            pega_intra_batch_flag TEXT,
+            myfeed_reminder_flag TEXT,
+            previous_entry_id INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    existing_dag_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(dag_entries)").fetchall()
+    }
+    if (
+        "skip_run_base_completion_toke" in existing_dag_columns
+        and "skip_run_base_completion_token" not in existing_dag_columns
+    ):
+        conn.execute(
+            "ALTER TABLE dag_entries RENAME COLUMN skip_run_base_completion_toke TO skip_run_base_completion_token"
+        )
+        existing_dag_columns.remove("skip_run_base_completion_toke")
+        existing_dag_columns.add("skip_run_base_completion_token")
+    if "skip_run_base_completion_token" not in existing_dag_columns:
+        conn.execute(
+            "ALTER TABLE dag_entries ADD COLUMN skip_run_base_completion_token TEXT NOT NULL DEFAULT 'N'"
+        )
+        existing_dag_columns.add("skip_run_base_completion_token")
+    if "previous_entry_id" not in existing_dag_columns:
+        conn.execute("ALTER TABLE dag_entries ADD COLUMN previous_entry_id INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_dag_entries_dag_id ON dag_entries(dag_id)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dag_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            task_name TEXT NOT NULL,
+            shell_command TEXT NOT NULL,
+            dataproc_bucket TEXT,
+            main_file_run_on_dataproc TEXT,
+            main_python_args TEXT,
+            dependency_task TEXT,
+            file_wait_bucket TEXT NOT NULL,
+            file_wait TEXT,
+            filewait_time_out_in_seconds TEXT NOT NULL,
+            sensor_task_name TEXT,
+            parent_dag TEXT,
+            parent_task TEXT,
+            marker_task_name TEXT,
+            child_dag TEXT,
+            child_task_id TEXT,
+            task_inactive_flag TEXT,
+            trigger_rule TEXT,
+            task_unique_key TEXT NOT NULL,
+            monthly_start_day TEXT,
+            monthly_end_day TEXT,
+            weekly_start_day TEXT,
+            weekly_end_day TEXT,
+            previous_entry_id INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    existing_task_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(task_entries)").fetchall()
+    }
+    if (
+        "filewait_time_out_in_secon" in existing_task_columns
+        and "filewait_time_out_in_seconds" not in existing_task_columns
+    ):
+        conn.execute(
+            "ALTER TABLE task_entries RENAME COLUMN filewait_time_out_in_secon TO filewait_time_out_in_seconds"
+        )
+        existing_task_columns.remove("filewait_time_out_in_secon")
+        existing_task_columns.add("filewait_time_out_in_seconds")
+    if "filewait_time_out_in_seconds" not in existing_task_columns:
+        conn.execute(
+            "ALTER TABLE task_entries ADD COLUMN filewait_time_out_in_seconds TEXT NOT NULL DEFAULT '0'"
+        )
+        existing_task_columns.add("filewait_time_out_in_seconds")
+    if "previous_entry_id" not in existing_task_columns:
+        conn.execute("ALTER TABLE task_entries ADD COLUMN previous_entry_id INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_entries_unique_key ON task_entries(task_unique_key)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_entries_task_id ON task_entries(task_id)"
+    )
+
+
+@contextmanager
+def connect(*, write: bool = False, snapshot: bool = False):
+    if omnibase_storage is not None:
+        with omnibase_storage.connect(write=write, snapshot=snapshot) as conn:
+            yield conn
+        return
+
+    if snapshot:
+        conn = sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        conn.row_factory = sqlite3.Row
+    else:
+        conn = connect_sqlite()
+
+    with closing(conn), conn:
+        if snapshot:
+            conn.execute("BEGIN")
+        yield conn
 
 
 def init_db() -> None:
-    with connect() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS mc_entries (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            proposition_active TEXT, py_name TEXT NOT NULL, py_label TEXT, bs_group TEXT,
-            prod_start_dt TEXT, eligibility_rule TEXT, start_date TEXT, end_date TEXT
-        )""")
-        if "py_label" not in {row["name"] for row in conn.execute("PRAGMA table_info(mc_entries)")}:
-            conn.execute("ALTER TABLE mc_entries ADD COLUMN py_label TEXT")
-        if "bs_group" not in {row["name"] for row in conn.execute("PRAGMA table_info(mc_entries)")}:
-            conn.execute("ALTER TABLE mc_entries ADD COLUMN bs_group TEXT")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_mc_py_name ON mc_entries(py_name COLLATE NOCASE)")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_num TEXT NOT NULL,
-                action TEXT NOT NULL CHECK(action IN ('STOP', 'RESUME')),
-                start_date TEXT NOT NULL,
-                end_date TEXT NOT NULL,
-                maker TEXT NOT NULL,
-                input_date TEXT NOT NULL,
-                checker TEXT,
-                approval_date TEXT,
-                remark TEXT NOT NULL,
-                pod TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected', 'exported')),
-                reject_reason TEXT,
-                export_batch_id TEXT,
-                created_by TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                previous_request_id INTEGER
-            )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_requests_run_num ON requests(run_num)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status)"
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS dag_entries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dag_id TEXT NOT NULL,
-                description TEXT NOT NULL,
-                schedule_interval TEXT NOT NULL,
-                event_date_table TEXT,
-                start_datetime TEXT NOT NULL,
-                end_date TEXT NOT NULL,
-                status TEXT NOT NULL,
-                email TEXT NOT NULL,
-                owner TEXT NOT NULL,
-                last_released_date TEXT,
-                gcp_project_id TEXT NOT NULL,
-                ad_group TEXT NOT NULL,
-                machine_type TEXT NOT NULL,
-                mount_bucket TEXT NOT NULL,
-                image_version TEXT NOT NULL,
-                request_type TEXT NOT NULL,
-                num_workers TEXT,
-                bucket_folder TEXT NOT NULL,
-                run_on_holiday TEXT NOT NULL,
-                vm_alive_days TEXT,
-                skip_run_base_completion_token TEXT NOT NULL,
-                token_file_bucket TEXT,
-                token_file_path_in_bucket TEXT,
-                token_file_offset TEXT NOT NULL,
-                pega_night_batch_flag TEXT,
-                stop_successful_mail_ser TEXT,
-                pega_intra_batch_flag TEXT,
-                myfeed_reminder_flag TEXT,
-                previous_entry_id INTEGER,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        existing_dag_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(dag_entries)").fetchall()
-        }
-        if (
-            "skip_run_base_completion_toke" in existing_dag_columns
-            and "skip_run_base_completion_token" not in existing_dag_columns
-        ):
-            conn.execute(
-                "ALTER TABLE dag_entries RENAME COLUMN skip_run_base_completion_toke TO skip_run_base_completion_token"
-            )
-            existing_dag_columns.remove("skip_run_base_completion_toke")
-            existing_dag_columns.add("skip_run_base_completion_token")
-        if "skip_run_base_completion_token" not in existing_dag_columns:
-            conn.execute(
-                "ALTER TABLE dag_entries ADD COLUMN skip_run_base_completion_token TEXT NOT NULL DEFAULT 'N'"
-            )
-            existing_dag_columns.add("skip_run_base_completion_token")
-        if "previous_entry_id" not in existing_dag_columns:
-            conn.execute("ALTER TABLE dag_entries ADD COLUMN previous_entry_id INTEGER")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_dag_entries_dag_id ON dag_entries(dag_id)"
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS task_entries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                dag_id TEXT NOT NULL,
-                task_id TEXT NOT NULL,
-                task_name TEXT NOT NULL,
-                shell_command TEXT NOT NULL,
-                dataproc_bucket TEXT,
-                main_file_run_on_dataproc TEXT,
-                main_python_args TEXT,
-                dependency_task TEXT,
-                file_wait_bucket TEXT NOT NULL,
-                file_wait TEXT,
-                filewait_time_out_in_seconds TEXT NOT NULL,
-                sensor_task_name TEXT,
-                parent_dag TEXT,
-                parent_task TEXT,
-                marker_task_name TEXT,
-                child_dag TEXT,
-                child_task_id TEXT,
-                task_inactive_flag TEXT,
-                trigger_rule TEXT,
-                task_unique_key TEXT NOT NULL,
-                monthly_start_day TEXT,
-                monthly_end_day TEXT,
-                weekly_start_day TEXT,
-                weekly_end_day TEXT,
-                previous_entry_id INTEGER,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        existing_task_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(task_entries)").fetchall()
-        }
-        if (
-            "filewait_time_out_in_secon" in existing_task_columns
-            and "filewait_time_out_in_seconds" not in existing_task_columns
-        ):
-            conn.execute(
-                "ALTER TABLE task_entries RENAME COLUMN filewait_time_out_in_secon TO filewait_time_out_in_seconds"
-            )
-            existing_task_columns.remove("filewait_time_out_in_secon")
-            existing_task_columns.add("filewait_time_out_in_seconds")
-        if "filewait_time_out_in_seconds" not in existing_task_columns:
-            conn.execute(
-                "ALTER TABLE task_entries ADD COLUMN filewait_time_out_in_seconds TEXT NOT NULL DEFAULT '0'"
-            )
-            existing_task_columns.add("filewait_time_out_in_seconds")
-        if "previous_entry_id" not in existing_task_columns:
-            conn.execute("ALTER TABLE task_entries ADD COLUMN previous_entry_id INTEGER")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_task_entries_unique_key ON task_entries(task_unique_key)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_task_entries_task_id ON task_entries(task_id)"
-        )
+    global omnibase_storage
+    if not OMNIBASE_DATASET:
+        with closing(connect_sqlite()) as conn, conn:
+            init_sqlite_schema(conn)
+        return
+
+    storage = Omnibase(
+        OMNIBASE_DATASET,
+        os.environ.get("SKIP_LOADING_OMNIBASE_PREFIX", "skip_loading"),
+        os.environ.get("SKIP_LOADING_OMNIBASE_LOCATION"),
+    )
+    with closing(sqlite3.connect(":memory:")) as schema:
+        schema.row_factory = sqlite3.Row
+        init_sqlite_schema(schema)
+        storage.initialize(schema, EFFECTIVE_REQUESTS_SQL)
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    omnibase_storage = storage
 
 
 def today() -> date:
@@ -338,12 +408,6 @@ def parse_excel_date(value: Any) -> date | None:
         except ValueError:
             pass
     raise ValueError(f"Cannot parse Excel date: {text}")
-
-
-def excel_date_value(value: str | None, field: str) -> date | str:
-    if not value:
-        return ""
-    return parse_date(value, field)
 
 
 def normalize_run_num(value: str) -> str:
@@ -402,6 +466,10 @@ def current_status_from_row(row: sqlite3.Row | None) -> str:
     return "RESUMED"
 
 
+class SubmissionKeyConflict(ValueError):
+    """The submission key was previously used for different content."""
+
+
 def create_request(payload: dict[str, Any]) -> dict[str, Any]:
     run_num = normalize_run_num(str(payload.get("run_num", "")))
     action = require_text(payload, "action", "Action").upper()
@@ -414,8 +482,37 @@ def create_request(payload: dict[str, Any]) -> dict[str, Any]:
     pod = require_text(payload, "pod", "POD")
     remark = require_text(payload, "remark", "Remark")
 
+    submission_key = payload.get("idempotency_key")
+    payload_hash = None
+    if submission_key is not None:
+        if not isinstance(submission_key, str) or not re.fullmatch(r"[0-9a-f]{32}", submission_key):
+            raise ValueError("Idempotency key must be 32 lowercase hexadecimal characters")
+        content = json.dumps([run_num, action, maker, created_by, checker, pod, remark])
+        payload_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
     now = datetime.now().isoformat(timespec="seconds")
-    with connect() as conn:
+    with connect(write=True) as conn:
+        if submission_key is not None:
+            if isinstance(conn, sqlite3.Connection):
+                # Acquire the write lock before looking up the key.
+                conn.execute("BEGIN IMMEDIATE")
+            saved = conn.execute(
+                """
+                SELECT request_id, payload_hash
+                FROM request_submissions WHERE submission_key = ?
+                """,
+                (submission_key,),
+            ).fetchone()
+            if saved is not None:
+                if saved["payload_hash"] != payload_hash:
+                    raise SubmissionKeyConflict("This submission key was used for different request content")
+                row = conn.execute(
+                    "SELECT * FROM requests WHERE id = ?", (saved["request_id"],)
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("The original request for this submission key could not be found")
+                return row_to_dict(row)
+
         previous = latest_any_request(conn, run_num)
         latest_effective = latest_effective_request(conn, run_num)
 
@@ -453,6 +550,14 @@ def create_request(payload: dict[str, Any]) -> dict[str, Any]:
                 previous["id"] if previous else None,
             ),
         )
+        if submission_key is not None:
+            conn.execute(
+                """
+                INSERT INTO request_submissions (submission_key, payload_hash, request_id)
+                VALUES (?, ?, ?)
+                """,
+                (submission_key, payload_hash, cursor.lastrowid),
+            )
         row = conn.execute(
             "SELECT * FROM requests WHERE id = ?", (cursor.lastrowid,)
         ).fetchone()
@@ -606,7 +711,7 @@ def import_history_excel(file_bytes: bytes) -> dict[str, Any]:
 
     now = datetime.now().isoformat(timespec="seconds")
     imported_ids: list[int] = []
-    with connect() as conn:
+    with connect(write=True) as conn:
         for item in latest_by_run_num.values():
             previous = latest_any_request(conn, item["run_num"])
             cursor = conn.execute(
@@ -664,33 +769,27 @@ def create_dag_entry(payload: dict[str, Any]) -> dict[str, Any]:
     if missing:
         raise ValueError(f"Required DAG fields missing: {', '.join(missing)}")
 
+    with connect(write=True) as conn:
+        return insert_config_entry(conn, "dag", values, latest_dag_entry(conn, values["dag_id"]))
+
+
+def insert_config_entry(conn, kind: str, values: dict[str, str], previous) -> dict[str, Any]:
+    table, columns, _, _ = config_change_type(kind)
     now = datetime.now().isoformat(timespec="seconds")
-    keys = [key for key, _label in DAG_COLUMNS]
+    keys = [key for key, _label in columns]
     columns_sql = ", ".join(keys)
     placeholders = ", ".join("?" for _ in keys)
-    with connect() as conn:
-        previous = latest_dag_entry(conn, values["dag_id"])
-        cursor = conn.execute(
-            f"""
-            INSERT INTO dag_entries (
-                {columns_sql}, previous_entry_id, created_at, updated_at
-            )
-            VALUES ({placeholders}, ?, ?, ?)
-            """,
-            (
-                *[values[key] for key in keys],
-                previous["id"] if previous else None,
-                now,
-                now,
-            ),
-        )
-        row = conn.execute(
-            "SELECT * FROM dag_entries WHERE id = ?", (cursor.lastrowid,)
-        ).fetchone()
-        return row_to_dict(row)
+    cursor = conn.execute(
+        f"""
+        INSERT INTO {table} ({columns_sql}, previous_entry_id, created_at, updated_at)
+        VALUES ({placeholders}, ?, ?, ?)
+        """,
+        (*[values[key] for key in keys], previous["id"] if previous else None, now, now),
+    )
+    return row_to_dict(conn.execute(f"SELECT * FROM {table} WHERE id = ?", (cursor.lastrowid,)).fetchone())
 
 
-def import_dag_excel(file_bytes: bytes) -> dict[str, Any]:
+def import_dag_excel(file_bytes: bytes, review=None) -> dict[str, Any]:
     workbook = load_workbook(BytesIO(file_bytes), data_only=True)
     sheet = workbook["DAG"] if "DAG" in workbook.sheetnames else workbook.active
     rows = list(sheet.iter_rows(values_only=True))
@@ -745,7 +844,7 @@ def import_dag_excel(file_bytes: bytes) -> dict[str, Any]:
     skipped_unchanged = 0
     failed_rows: list[dict[str, Any]] = []
 
-    with connect() as conn:
+    with connect(write=True) as conn:
         for row_number, row in enumerate(rows[header_row_index + 1 :], start=header_row_index + 2):
             values = {
                 key: cell_text(cell(row, key, label, *aliases.get(key, ())))
@@ -771,6 +870,10 @@ def import_dag_excel(file_bytes: bytes) -> dict[str, Any]:
             previous = latest_dag_entry(conn, values["dag_id"])
             if dag_values_match(previous, values):
                 skipped_unchanged += 1
+                continue
+
+            if review is not None:
+                imported_ids.append(queue_config_change(conn, "dag", values, previous, review))
                 continue
 
             now = datetime.now().isoformat(timespec="seconds")
@@ -900,10 +1003,12 @@ def get_dag_history(dag_id: str, page: int = 1, page_size: int = 3) -> dict[str,
         offset = (page - 1) * page_size
         history = conn.execute(
             """
-            SELECT *
-            FROM dag_entries
-            WHERE LOWER(dag_id) = LOWER(?)
-            ORDER BY id DESC
+            SELECT d.*, c.maker, c.checker
+            FROM dag_entries d
+            LEFT JOIN config_changes c
+                ON c.applied_entry_id = d.id AND c.kind = 'dag' AND c.approval_status = 'approved'
+            WHERE LOWER(d.dag_id) = LOWER(?)
+            ORDER BY d.id DESC
             LIMIT ? OFFSET ?
             """,
             (dag_id, page_size, offset),
@@ -973,60 +1078,6 @@ def dag_history_row_to_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[
     return item
 
 
-def export_dag_excel() -> dict[str, Any]:
-    batch_id = datetime.now().strftime("dag-export-%Y%m%d-%H%M%S")
-    output_path = EXPORT_DIR / f"dag_scheduler_{batch_id}.xlsx"
-
-    with connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT d.*
-            FROM dag_entries d
-            JOIN (
-                SELECT LOWER(dag_id) AS dag_key, MAX(id) AS max_id
-                FROM dag_entries
-                GROUP BY LOWER(dag_id)
-            ) latest ON latest.max_id = d.id
-            ORDER BY d.dag_id
-            """
-        ).fetchall()
-
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "DAG"
-    headers = [label for _key, label in DAG_COLUMNS]
-    sheet.append(headers)
-    for cell in sheet[1]:
-        cell.font = Font(bold=True)
-        cell.fill = PatternFill("solid", fgColor="D9EAF7")
-
-    for row in rows:
-        sheet.append([row[key] or "" for key, _label in DAG_COLUMNS])
-
-    for index, (_key, label) in enumerate(DAG_COLUMNS, start=1):
-        width = min(max(len(label) + 4, 14), 34)
-        sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = width
-
-    if rows:
-        table_ref = f"A1:{sheet.cell(row=len(rows) + 1, column=len(headers)).coordinate}"
-        table = Table(displayName="DAGTable", ref=table_ref)
-        table.tableStyleInfo = TableStyleInfo(
-            name="TableStyleMedium2",
-            showFirstColumn=False,
-            showLastColumn=False,
-            showRowStripes=True,
-            showColumnStripes=False,
-        )
-        sheet.add_table(table)
-
-    workbook.save(output_path)
-    return {
-        "batch_id": batch_id,
-        "file": str(output_path),
-        "record_count": len(rows),
-    }
-
-
 def missing_required_task_fields(values: dict[str, str]) -> list[str]:
     return [label for key, label in TASK_COLUMNS if key in TASK_REQUIRED_FIELDS and not values[key]]
 
@@ -1070,7 +1121,7 @@ def create_task_entry(payload: dict[str, Any]) -> dict[str, Any]:
     keys = [key for key, _label in TASK_COLUMNS]
     columns_sql = ", ".join(keys)
     placeholders = ", ".join("?" for _ in keys)
-    with connect() as conn:
+    with connect(write=True) as conn:
         previous = latest_task_entry(conn, values["task_id"])
         cursor = conn.execute(
             f"""
@@ -1092,7 +1143,7 @@ def create_task_entry(payload: dict[str, Any]) -> dict[str, Any]:
         return row_to_dict(row)
 
 
-def import_tasks_excel(file_bytes: bytes) -> dict[str, Any]:
+def import_tasks_excel(file_bytes: bytes, review=None) -> dict[str, Any]:
     workbook = load_workbook(BytesIO(file_bytes), data_only=True)
     sheet = workbook["TASKS"] if "TASKS" in workbook.sheetnames else workbook.active
     rows = list(sheet.iter_rows(values_only=True))
@@ -1126,7 +1177,7 @@ def import_tasks_excel(file_bytes: bytes) -> dict[str, Any]:
     skipped_unchanged = 0
     failed_rows: list[dict[str, Any]] = []
 
-    with connect() as conn:
+    with connect(write=True) as conn:
         for row_number, row in enumerate(rows[1:], start=2):
             values = {
                 key: cell_text(cell(row, key, label, *aliases.get(key, ())))
@@ -1151,6 +1202,10 @@ def import_tasks_excel(file_bytes: bytes) -> dict[str, Any]:
             previous = latest_task_entry(conn, values["task_id"])
             if task_values_match(previous, values):
                 skipped_unchanged += 1
+                continue
+
+            if review is not None:
+                imported_ids.append(queue_config_change(conn, "task", values, previous, review))
                 continue
 
             now = datetime.now().isoformat(timespec="seconds")
@@ -1182,6 +1237,120 @@ def import_tasks_excel(file_bytes: bytes) -> dict[str, Any]:
         "failed_rows": failed_rows[:10],
         "imported_ids": imported_ids,
     }
+
+
+def config_change_type(kind: str):
+    if kind == "dag":
+        return "dag_entries", DAG_COLUMNS, "dag_id", latest_dag_entry
+    if kind == "task":
+        return "task_entries", TASK_COLUMNS, "task_id", latest_task_entry
+    raise ValueError("Unknown configuration type")
+
+
+def config_review_fields(payload):
+    maker = config_review_text(payload, "maker", "Maker")
+    checker = config_review_text(payload, "checker", "Checker")
+    if maker.casefold() == checker.casefold():
+        raise ValueError("Maker and Checker must be different")
+    return maker, checker
+
+
+def config_review_text(payload, name, label):
+    if not isinstance(payload.get(name), str):
+        raise ValueError(f"{label} is required")
+    return require_text(payload, name, label)
+
+
+def queue_config_change(conn, kind, values, previous, review) -> int:
+    _, _, key, _ = config_change_type(kind)
+    return conn.execute(
+        """
+        INSERT INTO config_changes (
+            kind, business_key, proposed_values, base_entry_id,
+            maker, checker, purpose, approval_status, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, '', 'pending', ?)
+        """,
+        (kind, values[key], json.dumps(values), previous["id"] if previous else None,
+         *review, datetime.now().isoformat(timespec="seconds")),
+    ).lastrowid
+
+
+def submit_config_change(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    _, columns, key, latest = config_change_type(kind)
+    review = config_review_fields(payload)
+    values = {name: normalize_optional_text(payload, name) for name, _ in columns}
+    missing = (missing_required_dag_fields(values) if kind == "dag"
+               else missing_required_task_fields(values))
+    if missing:
+        raise ValueError(f"Required fields missing: {', '.join(missing)}")
+    if kind == "task":
+        values["task_unique_key"] = calculated_task_unique_key(values)
+    with connect(write=True) as conn:
+        previous = latest(conn, values[key])
+        base_id = previous["id"] if previous else None
+        if "base_entry_id" in payload and payload["base_entry_id"] != base_id:
+            raise ValueError("The current version changed. Reload it before submitting.")
+        change_id = queue_config_change(conn, kind, values, previous, review)
+    return {"id": change_id, "approval_status": "pending"}
+
+
+def list_config_changes(kind, status, checker, page):
+    config_change_type(kind)
+    if status not in {"pending", "approved", "rejected"}:
+        raise ValueError("Unknown approval status")
+    where = "WHERE kind = ? AND approval_status = ?"
+    params = [kind, status]
+    if checker:
+        where += " AND LOWER(checker) = LOWER(?)"
+        params.append(checker.strip())
+    page_size = 20
+    with connect() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS count FROM config_changes {where}", params
+        ).fetchone()["count"]
+        page = min(page, max(1, (total + page_size - 1) // page_size))
+        rows = conn.execute(
+            f"SELECT * FROM config_changes {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (*params, page_size, (page - 1) * page_size),
+        ).fetchall()
+    return paginated_payload(rows, total, page, page_size)
+
+
+def decide_config_change(change_id, payload):
+    decision = config_review_text(payload, "decision", "Decision").lower()
+    checker = config_review_text(payload, "checker", "Checker")
+    if decision not in {"approve", "reject"}:
+        raise ValueError("Decision must be approve or reject")
+    reason = config_review_text(payload, "reject_reason", "Reject reason") if decision == "reject" else None
+    status = "approved" if decision == "approve" else "rejected"
+    with connect(write=True) as conn:
+        if isinstance(conn, sqlite3.Connection):
+            conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM config_changes WHERE id = ?", (change_id,)).fetchone()
+        if row is None or row["approval_status"] != "pending":
+            raise ValueError("Only pending changes can be approved or rejected")
+        if row["checker"].casefold() != checker.casefold():
+            raise ValueError("This change is assigned to another checker")
+        applied_id = None
+        if decision == "approve":
+            _, _, _, latest = config_change_type(row["kind"])
+            previous = latest(conn, row["business_key"])
+            if (previous["id"] if previous else None) != row["base_entry_id"]:
+                raise ValueError("The current version changed. Reject this proposal and submit a new one.")
+            applied = insert_config_entry(conn, row["kind"], json.loads(row["proposed_values"]), previous)
+            applied_id = applied["id"]
+        updated = conn.execute(
+            """
+            UPDATE config_changes
+            SET approval_status = ?, decided_at = ?, reject_reason = ?, applied_entry_id = CAST(? AS INT64)
+            WHERE id = ? AND approval_status = 'pending'
+            """,
+            (status, datetime.now().isoformat(timespec="seconds"), reason, applied_id, change_id),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("This change has already been processed")
+    return {"id": change_id, "approval_status": status, "applied_entry_id": applied_id}
 
 
 def list_task_entries(task_id: str | None = None, page: int = 1, page_size: int = 3) -> dict[str, Any]:
@@ -1246,10 +1415,12 @@ def get_task_history(task_id: str, page: int = 1, page_size: int = 3) -> dict[st
         offset = (page - 1) * page_size
         history = conn.execute(
             """
-            SELECT *
-            FROM task_entries
-            WHERE LOWER(task_id) = LOWER(?)
-            ORDER BY id DESC
+            SELECT t.*, c.maker, c.checker
+            FROM task_entries t
+            LEFT JOIN config_changes c
+                ON c.applied_entry_id = t.id AND c.kind = 'task' AND c.approval_status = 'approved'
+            WHERE LOWER(t.task_id) = LOWER(?)
+            ORDER BY t.id DESC
             LIMIT ? OFFSET ?
             """,
             (task_id, page_size, offset),
@@ -1317,60 +1488,6 @@ def task_history_row_to_dict(conn: sqlite3.Connection, row: sqlite3.Row) -> dict
             )
     item["changes"] = changes
     return item
-
-
-def export_tasks_excel() -> dict[str, Any]:
-    batch_id = datetime.now().strftime("tasks-export-%Y%m%d-%H%M%S")
-    output_path = EXPORT_DIR / f"tasks_{batch_id}.xlsx"
-
-    with connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT t.*
-            FROM task_entries t
-            JOIN (
-                SELECT LOWER(task_id) AS task_key, MAX(id) AS max_id
-                FROM task_entries
-                GROUP BY LOWER(task_id)
-            ) latest ON latest.max_id = t.id
-            ORDER BY t.task_id
-            """
-        ).fetchall()
-
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "TASKS"
-    headers = [label for _key, label in TASK_COLUMNS]
-    sheet.append(headers)
-    for cell in sheet[1]:
-        cell.font = Font(bold=True)
-        cell.fill = PatternFill("solid", fgColor="D9EAF7")
-
-    for row in rows:
-        sheet.append([row[key] or "" for key, _label in TASK_COLUMNS])
-
-    for index, (_key, label) in enumerate(TASK_COLUMNS, start=1):
-        width = min(max(len(label) + 4, 14), 40)
-        sheet.column_dimensions[sheet.cell(row=1, column=index).column_letter].width = width
-
-    if rows:
-        table_ref = f"A1:{sheet.cell(row=len(rows) + 1, column=len(headers)).coordinate}"
-        table = Table(displayName="TasksTable", ref=table_ref)
-        table.tableStyleInfo = TableStyleInfo(
-            name="TableStyleMedium2",
-            showFirstColumn=False,
-            showLastColumn=False,
-            showRowStripes=True,
-            showColumnStripes=False,
-        )
-        sheet.add_table(table)
-
-    workbook.save(output_path)
-    return {
-        "batch_id": batch_id,
-        "file": str(output_path),
-        "record_count": len(rows),
-    }
 
 
 def run_nums_from_task_id(task_id: str) -> list[str]:
@@ -1509,9 +1626,7 @@ def check_running_status(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Each pyName must be a non-empty string")
     names = list(dict.fromkeys(value.strip() for value in values))
     current_day = today()
-    with closing(sqlite3.connect(DB_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
+    with connect(snapshot=True) as conn:
         rows = conn.execute("SELECT * FROM mc_entries ORDER BY id").fetchall()
         by_name: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
@@ -1722,7 +1837,7 @@ def decide_request(request_id: int, payload: dict[str, Any]) -> dict[str, Any]:
 
     status = "approved" if decision == "approve" else "rejected"
     now = datetime.now().isoformat(timespec="seconds")
-    with connect() as conn:
+    with connect(write=True) as conn:
         existing = conn.execute(
             "SELECT * FROM requests WHERE id = ?", (request_id,)
         ).fetchone()
@@ -1735,7 +1850,7 @@ def decide_request(request_id: int, payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("This request is assigned to another checker")
         if not assigned_checker:
             raise ValueError("This request has no assigned checker")
-        conn.execute(
+        updated = conn.execute(
             """
             UPDATE requests
             SET status = ?,
@@ -1743,9 +1858,18 @@ def decide_request(request_id: int, payload: dict[str, Any]) -> dict[str, Any]:
                 approval_date = ?,
                 reject_reason = ?,
                 updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status = 'pending'
             """,
             (status, checker, today().isoformat(), reject_reason, now, request_id),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("This request has already been processed")
+        conn.execute(
+            """
+            INSERT INTO request_events (request_id, event_type, checker, occurred_at, reject_reason)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (request_id, status, checker, now, reject_reason),
         )
         row = conn.execute(
             "SELECT * FROM requests WHERE id = ?", (request_id,)
@@ -1753,120 +1877,22 @@ def decide_request(request_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         return row_to_dict(row)
 
 
+EFFECTIVE_REQUESTS_SQL = """
+    SELECT r.*
+    FROM requests r
+    JOIN (
+        SELECT run_num, MAX(id) AS max_id
+        FROM requests
+        WHERE status IN ('approved', 'exported')
+        GROUP BY run_num
+    ) latest ON latest.max_id = r.id
+"""
+
+
 def effective_export_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    rows = conn.execute(
-        """
-        SELECT r.*
-        FROM requests r
-        JOIN (
-            SELECT run_num, MAX(id) AS max_id
-            FROM requests
-            WHERE status IN ('approved', 'exported')
-            GROUP BY run_num
-        ) latest ON latest.max_id = r.id
-        ORDER BY r.created_at DESC, r.id DESC
-        """,
+    return conn.execute(
+        EFFECTIVE_REQUESTS_SQL + "ORDER BY r.created_at DESC, r.id DESC"
     ).fetchall()
-    return rows
-
-
-def export_excel() -> dict[str, Any]:
-    batch_id = datetime.now().strftime("export-%Y%m%d-%H%M%S")
-    output_path = EXPORT_DIR / f"skip_loading_{batch_id}.xlsx"
-
-    with connect() as conn:
-        rows = effective_export_rows(conn)
-
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = "Skip_Loading"
-        headers = [
-            "Run_Num",
-            "Start_Date",
-            "End_Date",
-            "Maker",
-            "Input_Date",
-            "Checker",
-            "Approval_Date",
-            "REMARK",
-            "POD",
-        ]
-        sheet.append(headers)
-        for cell in sheet[1]:
-            cell.font = Font(bold=True)
-            cell.fill = PatternFill("solid", fgColor="D9EAF7")
-
-        for row in rows:
-            sheet.append(
-                [
-                    row["run_num"],
-                    excel_date_value(row["start_date"], "Start_Date"),
-                    excel_date_value(row["end_date"], "End_Date"),
-                    row["maker"],
-                    excel_date_value(row["input_date"], "Input_Date"),
-                    row["checker"] or "",
-                    excel_date_value(row["approval_date"], "Approval_Date"),
-                    row["remark"],
-                    row["pod"],
-                ]
-            )
-
-        for column in ("B", "C", "E", "G"):
-            for cell in sheet[column][1:]:
-                if cell.value:
-                    cell.number_format = EXCEL_DATE_FORMAT
-
-        widths = {
-            "A": 12,
-            "B": 14,
-            "C": 14,
-            "D": 18,
-            "E": 14,
-            "F": 20,
-            "G": 16,
-            "H": 44,
-            "I": 12,
-        }
-        for column, width in widths.items():
-            sheet.column_dimensions[column].width = width
-
-        if rows:
-            table_ref = f"A1:I{len(rows) + 1}"
-            table = Table(displayName="SkipLoadingTable", ref=table_ref)
-            table.tableStyleInfo = TableStyleInfo(
-                name="TableStyleMedium2",
-                showFirstColumn=False,
-                showLastColumn=False,
-                showRowStripes=True,
-                showColumnStripes=False,
-            )
-            sheet.add_table(table)
-
-        workbook.save(output_path)
-
-        if rows:
-            now = datetime.now().isoformat(timespec="seconds")
-            row_ids = [row["id"] for row in rows]
-            placeholders = ",".join("?" for _ in row_ids)
-            conn.execute(
-                f"""
-                UPDATE requests
-                SET status = 'exported',
-                    export_batch_id = COALESCE(export_batch_id, ?),
-                    updated_at = ?
-                WHERE id IN ({placeholders})
-                """,
-                (batch_id, now, *row_ids),
-            )
-
-    backup_path = backup_database(batch_id)
-
-    return {
-        "batch_id": batch_id,
-        "file": str(output_path),
-        "backup_file": str(backup_path),
-        "record_count": len(rows),
-    }
 
 
 def summary() -> dict[str, Any]:
@@ -1886,7 +1912,7 @@ def summary() -> dict[str, Any]:
         }
 
 
-def api_response(handler: SimpleHTTPRequestHandler, status: int, payload: Any) -> None:
+def api_response(handler: BaseHTTPRequestHandler, status: int, payload: Any) -> None:
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1902,14 +1928,17 @@ def is_database_busy_error(exc: Exception) -> bool:
     return "database is locked" in message or "database is busy" in message
 
 
-def api_error_response(handler: SimpleHTTPRequestHandler, exc: Exception) -> None:
-    if is_database_busy_error(exc):
+def api_error_response(handler: BaseHTTPRequestHandler, exc: Exception) -> None:
+    if isinstance(exc, OmnibaseBusyError) or is_database_busy_error(exc):
         api_response(handler, 503, {"error": DATABASE_BUSY_MESSAGE})
+        return
+    if isinstance(exc, SubmissionKeyConflict):
+        api_response(handler, 409, {"error": str(exc)})
         return
     api_response(handler, 400, {"error": str(exc)})
 
 
-def read_json(handler: SimpleHTTPRequestHandler) -> dict[str, Any]:
+def read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
     length = int(handler.headers.get("Content-Length", "0"))
     if length == 0:
         return {}
@@ -1917,7 +1946,16 @@ def read_json(handler: SimpleHTTPRequestHandler) -> dict[str, Any]:
     return json.loads(raw.decode("utf-8"))
 
 
-def read_multipart_file(handler: SimpleHTTPRequestHandler, field_name: str) -> bytes:
+def read_multipart_file(handler: BaseHTTPRequestHandler, field_name: str) -> bytes:
+    fields = read_multipart_fields(handler)
+    if field_name not in fields:
+        raise ValueError("Uploaded file field not found")
+    if not fields[field_name]:
+        raise ValueError("Uploaded file is empty")
+    return fields[field_name]
+
+
+def read_multipart_fields(handler: BaseHTTPRequestHandler) -> dict[str, bytes]:
     content_type = handler.headers.get("Content-Type", "")
     if "multipart/form-data" not in content_type:
         raise ValueError("Expected multipart/form-data upload")
@@ -1928,17 +1966,29 @@ def read_multipart_file(handler: SimpleHTTPRequestHandler, field_name: str) -> b
     length = int(handler.headers.get("Content-Length", "0"))
     body = handler.rfile.read(length)
     delimiter = f"--{boundary}".encode()
+    fields = {}
     for part in body.split(delimiter):
-        if f'name="{field_name}"'.encode() not in part:
-            continue
         if b"\r\n\r\n" not in part:
             continue
-        content = part.split(b"\r\n\r\n", 1)[1]
-        content = content.rsplit(b"\r\n", 1)[0]
-        if not content:
-            raise ValueError("Uploaded file is empty")
-        return content
-    raise ValueError("Uploaded file field not found")
+        headers, content = part.split(b"\r\n\r\n", 1)
+        name = re.search(rb'(?:^|;)\s*name="([A-Za-z0-9_]+)"', headers)
+        if name:
+            fields[name.group(1).decode("ascii")] = content.removesuffix(b"\r\n")
+    return fields
+
+
+def submit_config_import(handler, kind):
+    fields = read_multipart_fields(handler)
+    review = config_review_fields({
+        name: fields.get(name, b"").decode("utf-8") for name in ("maker", "checker")
+    })
+    if not fields.get("file"):
+        raise ValueError("Uploaded file is empty")
+    importer = import_dag_excel if kind == "dag" else import_tasks_excel
+    result = importer(fields["file"], review=review)
+    result["submitted_count"] = result.pop("imported_count")
+    result["change_ids"] = result.pop("imported_ids")
+    return result
 
 
 def import_mc_excel(file_bytes: bytes) -> dict[str, Any]:
@@ -1975,8 +2025,8 @@ def import_mc_excel(file_bytes: bytes) -> dict[str, Any]:
             rows.append(tuple(cell_value(row[i]) for i in (0, 2, 8, 10, 12, 26, 27)) + (cell_value(row[bs_index]) if bs_index is not None else "",))
         if not rows:
             raise ValueError("No rows with a pyName found; no records were imported.")
-        with connect() as conn:
-            conn.execute("DELETE FROM mc_entries")
+        with connect(write=True) as conn:
+            conn.execute("DELETE FROM mc_entries WHERE TRUE")
             conn.executemany("""INSERT INTO mc_entries
                 (proposition_active, py_name, py_label, prod_start_dt, eligibility_rule, start_date, end_date, bs_group)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", rows)
@@ -1988,16 +2038,16 @@ def import_mc_excel(file_bytes: bytes) -> dict[str, Any]:
 def lookup_mc(key: str, page: int = 1, page_size: int = 10) -> dict[str, Any]:
     key = require_text({"key": key}, "key", "pyName")
     with connect() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM mc_entries WHERE py_name = ? COLLATE NOCASE", (key,)).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) AS count FROM mc_entries WHERE LOWER(py_name) = LOWER(?)", (key,)).fetchone()["count"]
         pages = max(1, (total + page_size - 1) // page_size)
         page = min(max(1, page), pages)
         rows = conn.execute("""SELECT proposition_active, py_name, py_label, prod_start_dt, eligibility_rule, start_date, end_date, bs_group
-            FROM mc_entries WHERE py_name = ? COLLATE NOCASE ORDER BY id DESC LIMIT ? OFFSET ?""",
+            FROM mc_entries WHERE LOWER(py_name) = LOWER(?) ORDER BY id DESC LIMIT ? OFFSET ?""",
             (key, page_size, (page - 1) * page_size)).fetchall()
     return {"items": [dict(row) for row in rows], "total": total, "page": page, "total_pages": pages}
 
 
-class AppHandler(SimpleHTTPRequestHandler):
+class AppHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         try:
@@ -2045,6 +2095,12 @@ class AppHandler(SimpleHTTPRequestHandler):
                         page=normalized_page(query.get("page", [None])[0]),
                     ),
                 )
+            elif parsed.path == "/api/config-changes":
+                query = parse_qs(parsed.query)
+                api_response(self, 200, list_config_changes(
+                    query.get("kind", [""])[0], query.get("status", ["pending"])[0],
+                    query.get("checker", [""])[0], normalized_page(query.get("page", [None])[0]),
+                ))
             elif parsed.path == "/api/dag-history":
                 query = parse_qs(parsed.query)
                 api_response(
@@ -2075,9 +2131,9 @@ class AppHandler(SimpleHTTPRequestHandler):
                         page=normalized_page(query.get("page", [None])[0]),
                     ),
                 )
-            elif parsed.path.startswith("/exports/"):
+            elif parsed.path.startswith("/exports/") and parsed.path.endswith(".json"):
                 self.serve_file(EXPORT_DIR / Path(parsed.path).name)
-            elif parsed.path == "/" or parsed.path.startswith("/static/"):
+            elif parsed.path in {"/", "/static/app.js", "/static/styles.css"}:
                 if parsed.path == "/":
                     path = STATIC_DIR / "index.html"
                 else:
@@ -2099,39 +2155,25 @@ class AppHandler(SimpleHTTPRequestHandler):
                 api_response(self, 200, import_history_excel(file_bytes))
                 return
             if parsed.path == "/api/dag-import":
-                file_bytes = read_multipart_file(self, "file")
-                api_response(self, 200, import_dag_excel(file_bytes))
+                api_response(self, 200, submit_config_import(self, "dag"))
                 return
             if parsed.path == "/api/tasks-import":
-                file_bytes = read_multipart_file(self, "file")
-                api_response(self, 200, import_tasks_excel(file_bytes))
+                api_response(self, 200, submit_config_import(self, "task"))
                 return
             payload = read_json(self)
             if parsed.path == "/api/running-status":
                 api_response(self, 200, check_running_status(payload))
-            elif parsed.path == "/api/running-status-excel":
-                data = running_status_excel(payload)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                self.send_header("Content-Disposition", 'attachment; filename="running-status.xlsx"')
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
             elif parsed.path == "/api/requests":
                 api_response(self, 201, create_request(payload))
             elif parsed.path == "/api/dag-entries":
-                api_response(self, 201, create_dag_entry(payload))
+                api_response(self, 201, submit_config_change("dag", payload))
             elif parsed.path == "/api/task-entries":
-                api_response(self, 201, create_task_entry(payload))
+                api_response(self, 201, submit_config_change("task", payload))
+            elif re.fullmatch(r"/api/config-changes/\d+/decision", parsed.path):
+                api_response(self, 200, decide_config_change(int(parsed.path.split("/")[3]), payload))
             elif parsed.path.startswith("/api/requests/") and parsed.path.endswith("/decision"):
                 request_id = int(parsed.path.split("/")[3])
                 api_response(self, 200, decide_request(request_id, payload))
-            elif parsed.path == "/api/export":
-                api_response(self, 200, export_excel())
-            elif parsed.path == "/api/dag-export":
-                api_response(self, 200, export_dag_excel())
-            elif parsed.path == "/api/tasks-export":
-                api_response(self, 200, export_tasks_excel())
             elif parsed.path == "/api/export-json":
                 api_response(self, 200, export_database_json())
             else:
