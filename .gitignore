@@ -9,3 +9,17 @@ dist/
 demo-lite-package/
 *.spec
 skip-loading-interface-demo.zip
+
+# Local AI tooling and environment files
+.agents/
+.codex/
+AGENTS.md
+docs/agents/
+.env
+.env.*
+
+# Local data, Jupyter demo runtime and test databases
+/data/
+/jupyter-demo-runtime-f61216/
+/tmpwydq8e7s/
+/tmpxshsw1ys/
